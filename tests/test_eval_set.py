@@ -112,6 +112,7 @@ from inspect_ai.scorer import (
 )
 from inspect_ai.scorer._match import includes
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.tool._tool_info import REDACTED
 from inspect_ai.util import (
     ComposeConfig,
     SandboxEnvironment,
@@ -1682,6 +1683,108 @@ def test_task_identifier_with_redacted_model_args():
         return resolve_tasks([task1], {}, model1, None, None, None)
 
     run_eval_set(create_resolved_tasks)
+
+
+@pytest.mark.parametrize("plaintext_log", [False, True])
+def test_eval_set_matches_logs_with_and_without_redacted_credentials(
+    tmp_path: Path, plaintext_log: bool
+) -> None:
+    def run_eval_set() -> tuple[bool, list[EvalLog]]:
+        headers = GenerateConfig(extra_headers={"Authorization": "secret"})
+        return eval_set(
+            hello_world(),
+            log_dir=str(tmp_path),
+            log_format="json",
+            model=get_model(
+                "mockllm/model",
+                config=headers,
+                auth_token="secret",
+                default_headers={"X-Api-Key": "secret", "X-Team": "evals"},
+            ),
+            model_roles={
+                "grader": get_model("mockllm/grader", config=headers, token="secret")
+            },
+            extra_headers={"Cookie": "secret"},
+        )
+
+    success, logs = run_eval_set()
+    assert success
+    log_file = Path(local_path(logs[0].location))
+    assert "secret" not in log_file.read_text()
+    if plaintext_log:
+        # a log written before credentials were redacted records them
+        log_file.write_text(log_file.read_text().replace(REDACTED, "secret"))
+        header = read_eval_log(str(log_file), header_only=True)
+        assert header.eval.model_args["auth_token"] == "secret"
+        assert header.plan.config.extra_headers == {"Cookie": "secret"}
+
+    # the existing log is the task's, so the task does not run again
+    success, logs = run_eval_set()
+    assert success
+    assert [Path(local_path(log.location)) for log in logs] == [log_file]
+    assert len(list_all_eval_logs(str(tmp_path))) == 1
+
+
+@solver
+def _asks_helpers(helpers: list[Model]) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return state
+
+    return solve
+
+
+@task
+def _helper_task(helper: Model) -> Task:
+    return Task(dataset=[Sample(input="hello")], solver=_asks_helpers([helper]))
+
+
+def test_eval_set_matches_log_with_plaintext_model_argument(tmp_path: Path) -> None:
+    def run_eval_set() -> tuple[bool, list[EvalLog]]:
+        helper = get_model(
+            "mockllm/helper",
+            base_url="https://user:secret@helper-test.invalid/v1",
+            config=GenerateConfig(extra_headers={"Authorization": "secret"}),
+            auth_token="secret",
+            aws_region="us-east-1",
+        )
+        return eval_set(
+            _helper_task(helper),
+            log_dir=str(tmp_path),
+            log_format="json",
+            model="mockllm/model",
+        )
+
+    success, logs = run_eval_set()
+    assert success
+    log_file = Path(local_path(logs[0].location))
+    log = json.loads(log_file.read_text())
+    recorded = {
+        "model": "mockllm/helper",
+        "config": {"extra_headers": {"Authorization": REDACTED}},
+        "base_url": f"https://{REDACTED}@helper-test.invalid/v1",
+        "model_args": {"auth_token": REDACTED},
+    }
+    assert log["eval"]["task_args_passed"] == {"helper": recorded}
+    assert log["plan"]["steps"][0]["params_passed"] == {"helpers": [recorded]}
+
+    # a log written before credentials were redacted records the model as given
+    plaintext = {
+        "model": "mockllm/helper",
+        "config": {"extra_headers": {"Authorization": "secret"}},
+        "base_url": "https://user:secret@helper-test.invalid/v1",
+        "model_args": {"auth_token": "secret", "aws_region": "us-east-1"},
+    }
+    for args in ["task_args", "task_args_passed"]:
+        log["eval"][args] = {"helper": plaintext}
+    for params in ["params", "params_passed"]:
+        log["plan"]["steps"][0][params] = {"helpers": [plaintext]}
+    log_file.write_text(json.dumps(log))
+
+    # the existing log is still the task's, so the task does not run again
+    success, logs = run_eval_set()
+    assert success
+    assert [Path(local_path(log.location)) for log in logs] == [log_file]
+    assert len(list_all_eval_logs(str(tmp_path))) == 1
 
 
 def test_task_identifier_with_model_roles_model_configs():

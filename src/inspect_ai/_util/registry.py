@@ -758,6 +758,10 @@ def is_registry_dict(o: object) -> TypeGuard[RegistryDict]:
 
 
 def registry_value(o: object) -> Any:
+    from inspect_ai.model._generate_config import (
+        GenerateConfig,
+        generate_config_for_log,
+    )
     from inspect_ai.model._model import Model
 
     # treat tuple as list
@@ -776,12 +780,16 @@ def registry_value(o: object) -> Any:
             params=registry_params(o),
         )
     elif isinstance(o, Model):
-        return ModelDict(
-            model=str(o),
-            config=jsonable_python(o.config),
-            base_url=o.api.base_url,
-            model_args=o.model_args,
+        return redact_model_dicts(
+            ModelDict(
+                model=str(o),
+                config=jsonable_python(o.config),
+                base_url=o.api.base_url,
+                model_args=o.model_args,
+            )
         )
+    elif isinstance(o, GenerateConfig):
+        return generate_config_for_log(o)
     else:
         return o
 
@@ -866,6 +874,39 @@ def is_model_dict(o: object) -> TypeGuard[ModelDict]:
         and "base_url" in o
         and "model_args" in o
     )
+
+
+def redact_model_dicts(value: Any) -> Any:
+    """Copy of `value` with the model dicts in it as logs record them.
+
+    A model dict is recorded with its credentials dropped or redacted (see
+    `model_args_for_log()`, `generate_config_for_log()` and
+    `base_url_for_log()`). Redacting twice gives the same result, so this also
+    brings a model dict from a log written before credentials were redacted to
+    the form recorded now.
+    """
+    from inspect_ai._util.redact import redact_credentials
+    from inspect_ai.model._model_config import base_url_for_log, model_args_for_log
+
+    if is_model_dict(value):
+        # a dict with a model dict's keys can hold anything, so check each value
+        model_dict: dict[str, Any] = dict(value)
+        config = model_dict["config"]
+        if isinstance(config, dict) and config.get("extra_headers"):
+            model_dict["config"] = config | {
+                "extra_headers": redact_credentials(config["extra_headers"])
+            }
+        if isinstance(model_dict["base_url"], str):
+            model_dict["base_url"] = base_url_for_log(model_dict["base_url"])
+        if isinstance(model_dict["model_args"], dict):
+            model_dict["model_args"] = model_args_for_log(model_dict["model_args"])
+        return model_dict
+    elif isinstance(value, dict):
+        return {k: redact_model_dicts(v) for k, v in value.items()}
+    elif isinstance(value, (list, tuple)):
+        return [redact_model_dicts(v) for v in value]
+    else:
+        return value
 
 
 def model_create_from_dict(d: ModelDict) -> object:
