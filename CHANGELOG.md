@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.294](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.293...0.3.294) (2026-12-01)
+
+
+### Features
+
+* **sentinel:** a sentinel inside Inspect records when each check ran and how long it took ([#6859](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6859)) ([327f1bb](https://github.com/UKGovernmentBEIS/inspect_ai/commit/327f1bb8d538f9c8738106cf09186c09067f4f18))
+
+
+### Bug Fixes
+
+* inspect ctl config --max-connections reaches models that start generating after the retune ([#6874](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6874)) ([2827765](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2827765b65f13834647e5bf30fb3ebb7a03c2276))
+* multi-epoch eval no longer aborts when a metric rejects partial epochs during progress or cancellation ([#6873](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6873)) ([696ee53](https://github.com/UKGovernmentBEIS/inspect_ai/commit/696ee53ba22437f08800f694cfdabd40e6295ac4))
+* **sentinel:** show when sidecar approval requests expire ([#6845](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6845)) ([8fa0ab2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8fa0ab2d637a8b965a90e76a9e23130b0f1ed904))
+
 ## [0.3.293](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.292...0.3.293) (2026-12-01)
 
 
