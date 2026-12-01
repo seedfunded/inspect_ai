@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from contextvars import Token, copy_context
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, Sequence, cast
+from typing import Any, Literal, Mapping, Sequence, cast
 
 import anyio
 import anyio.lowlevel
@@ -31,7 +31,10 @@ from inspect_ai._eval.handoff import (
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
-from inspect_ai.model._model_config import model_roles_config_to_model_roles
+from inspect_ai.model._model_config import (
+    ModelConfig,
+    model_roles_config_to_model_roles,
+)
 from inspect_ai.model._model_data.model_data import ModelCost
 from inspect_ai.model._model_info import set_model_cost
 from inspect_ai.model._util import resolve_model_costs, resolve_model_roles
@@ -69,6 +72,7 @@ from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._util.log_context import set_run_shape
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
+from inspect_ai._util.redact import fill_redacted, redacted_names
 from inspect_ai._util.registry import registry_lookup, registry_package_name
 from inspect_ai.approval._apply import init_tool_approval
 from inspect_ai.approval._policy import (
@@ -895,22 +899,34 @@ async def _eval_async_inner(
 
         resolve_model_costs(resolved_tasks, cost_limit)
 
-        # a model created from a log (eval-retry) can have redacted credentials:
-        # refuse them here rather than in every sample. A model passed as a
-        # task or solver argument is not checked: it refuses at its first
-        # request, which can be after the solver has run. A check here would
-        # also refuse a model the run never calls.
+        # a retry replays the config in the log, which records credential
+        # headers as redacted: one the task's own config sets is taken from the
+        # reloaded task
+        for resolved_task in resolved_tasks:
+            headers = kwargs.get("extra_headers")
+            task_headers = resolved_task.task.config.extra_headers
+            if headers and task_headers:
+                kwargs["extra_headers"] = fill_redacted(headers, task_headers)
+
+        # a model created from a log (eval-retry) can still have redacted
+        # credentials: refuse them here rather than in every sample. A model
+        # passed as a task or solver argument is not checked: it refuses at
+        # its first request, which can be after the solver has run. A check
+        # here would also refuse a model the run never calls.
         for resolved_task in resolved_tasks:
             resolved_task.model._refuse_redacted_credentials(
                 resolved_task.model.config.merge(
                     resolved_task.task.config.merge(GenerateConfig(**kwargs))
-                )
+                ),
+                hint=_RETRY_CREDENTIALS_HINT,
             )
             for role_models in (resolved_task.model_roles or {}).values():
                 for role_model in (
                     role_models if isinstance(role_models, list) else [role_models]
                 ):
-                    role_model._refuse_redacted_credentials(role_model.config)
+                    role_model._refuse_redacted_credentials(
+                        role_model.config, hint=_RETRY_CREDENTIALS_HINT
+                    )
 
         # make every resolved task's model addressable by the model pause
         # directives up-front, ahead of the dispatcher's own registration
@@ -1369,6 +1385,9 @@ def eval_retry(
     incomplete_max: int | float | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | str = dict(),
+    model_roles: ModelRoles | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1484,6 +1503,14 @@ def eval_retry(
             with `incomplete_action="retry"`.
         model_cost_config: YAML or JSON file with model prices for cost tracking
             (or dictionary of model names to ModelCost instances).
+        extra_headers: Values for request headers the log has redacted (logs
+            don't record credentials). Other headers are not added or changed.
+        model_args: Values for model args the log has redacted (a dictionary,
+            or a path to a JSON or YAML config file). Other args are not
+            added or changed.
+        model_roles: Models whose headers and args give the values the log has
+            redacted in the role of the same name. Nothing else about a role
+            is changed. Not supported for a role with more than one model.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1535,6 +1562,9 @@ def eval_retry(
             incomplete_max=incomplete_max,
             model_cost_config=model_cost_config,
             sentinel_proxy=sentinel_proxy,
+            extra_headers=extra_headers,
+            model_args=model_args,
+            model_roles=model_roles,
         )
 
     result = task_display().run_task_app(with_async_fs(run_task_app))
@@ -1569,6 +1599,58 @@ def _requalify_sample_ids(
         return f"{task}:{sample_id}"
     else:
         return sample_id
+
+
+_RETRY_CREDENTIALS_HINT = (
+    " A retry can take headers and model args again, in `extra_headers`, "
+    "`model_args` or `model_roles` (`--extra-headers`, `-M`, `--model-role`)."
+)
+
+
+def _fill_headers(
+    config: GenerateConfig, extra_headers: Mapping[str, str] | None
+) -> GenerateConfig:
+    """Copy of a config from a log, with redacted headers taken from `extra_headers`."""
+    headers = config.extra_headers
+    return config.model_copy(
+        update={"extra_headers": fill_redacted(headers, extra_headers)}
+        if headers
+        else None
+    )
+
+
+def _fill_model_roles(
+    logged: dict[str, ModelConfig | list[ModelConfig]] | None,
+    supplied: ModelRoles | None,
+) -> dict[str, ModelConfig | list[ModelConfig]] | None:
+    """Model roles from a log, with redacted credentials taken from `supplied`.
+
+    A role with nothing redacted is left as it is: the model supplied for it
+    is not created, and several models are not an error.
+    """
+    if not logged or not supplied:
+        return logged
+    filled = dict(logged)
+    for role, config in logged.items():
+        configs = config if isinstance(config, list) else [config]
+        if role not in supplied or not any(
+            redacted_names(c.config.extra_headers) or redacted_names(c.args)
+            for c in configs
+        ):
+            continue
+        model = (resolve_model_roles({role: supplied[role]}) or {})[role]
+        if isinstance(config, list) or isinstance(model, list):
+            raise PrerequisiteError(
+                f"Credentials can't be supplied for model role '{role}': a role "
+                "with more than one model is not supported."
+            )
+        filled[role] = config.model_copy(
+            update={
+                "config": _fill_headers(config.config, model.config.extra_headers),
+                "args": fill_redacted(config.args, model.model_args),
+            }
+        )
+    return filled
 
 
 def _check_merged_log_retry(eval_log: EvalLog) -> None:
@@ -1628,6 +1710,9 @@ async def eval_retry_async(
     incomplete_max: int | float | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    extra_headers: dict[str, str] | None = None,
+    model_args: dict[str, Any] | str = dict(),
+    model_roles: ModelRoles | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1718,6 +1803,14 @@ async def eval_retry_async(
             with `incomplete_action="retry"`.
         model_cost_config: YAML or JSON file with model prices for cost tracking
             (or dictionary of model names to ModelCost instances).
+        extra_headers: Values for request headers the log has redacted (logs
+            don't record credentials). Other headers are not added or changed.
+        model_args: Values for model args the log has redacted (a dictionary,
+            or a path to a JSON or YAML config file). Other args are not
+            added or changed.
+        model_roles: Models whose headers and args give the values the log has
+            redacted in the role of the same name. Nothing else about a role
+            is changed. Not supported for a role with more than one model.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1800,6 +1893,7 @@ async def eval_retry_async(
             )
 
     # eval them in turn
+    supplied_model_args = resolve_args(model_args)
     eval_logs: list[EvalLog] = []
     for i, eval_log in enumerate(retry_eval_logs):
         # don't start another retry once the caller is cancelled (under trio
@@ -1848,13 +1942,15 @@ async def eval_retry_async(
         # resolve the model
         model = get_model(
             model=eval_log.eval.model,
-            config=eval_log.eval.model_generate_config,
+            config=_fill_headers(eval_log.eval.model_generate_config, extra_headers),
             base_url=eval_log.eval.model_base_url,
-            **eval_log.eval.model_args,
+            **fill_redacted(eval_log.eval.model_args, supplied_model_args),
         )
 
         # resolve model roles
-        model_roles = model_roles_config_to_model_roles(eval_log.eval.model_roles)
+        retry_model_roles = model_roles_config_to_model_roles(
+            _fill_model_roles(eval_log.eval.model_roles, model_roles)
+        )
 
         # collect the rest of the params we need for the eval
         task_args = eval_log.eval.task_args_passed
@@ -1980,7 +2076,7 @@ async def eval_retry_async(
             acp_server if acp_server is not None else eval_log.eval.config.acp_server
         )
 
-        config = eval_log.plan.config
+        config = _fill_headers(eval_log.plan.config, extra_headers)
         config.max_retries = (
             max_retries if max_retries is not None else config.max_retries
         )
@@ -2023,7 +2119,7 @@ async def eval_retry_async(
                     log_info=None,
                 ),
                 model=model,
-                model_roles=model_roles,
+                model_roles=retry_model_roles,
                 task_args=task_args,
                 sandbox=eval_log.eval.sandbox,
                 sandbox_cleanup=sandbox_cleanup,

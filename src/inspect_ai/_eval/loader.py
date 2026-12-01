@@ -18,6 +18,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.module import load_module
 from inspect_ai._util.path import chdir_python, cwd_relative_path
+from inspect_ai._util.redact import redacted_names
 from inspect_ai._util.registry import (
     RegistryInfo,
     create_registry_object,
@@ -31,6 +32,7 @@ from inspect_ai.agent._agent import Agent
 from inspect_ai.agent._as_solver import as_solver
 from inspect_ai.log import EvalLog
 from inspect_ai.model import Model
+from inspect_ai.model._model_config import model_to_model_config
 from inspect_ai.scorer._metric import Metric, MetricSpec, metric_create
 from inspect_ai.scorer._scorer import Scorer, ScorerSpec, scorer_create
 from inspect_ai.solver._bridge import bridge
@@ -378,7 +380,10 @@ def resolve_previous_task(
         model=previous_task.model or loaded_task.model or model,
         # same precedence as as_resolved_tasks: eval roles outrank task roles
         model_roles=_merge_model_roles(
-            loaded_task.model_roles, model_roles, previous_task.model_roles
+            loaded_task.model_roles,
+            model_roles,
+            _task_roles_with_credentials(loaded_task.model_roles, model_roles),
+            previous_task.model_roles,
         ),
         sandbox=previous_task.sandbox,
         checkpoint=loaded_task.checkpoint,
@@ -400,6 +405,36 @@ def resolve_previous_task(
         initial_role_usage=initial_role_usage,
         input_media_policy="trusted_pre_run",
     )
+
+
+def _task_roles_with_credentials(
+    task_roles: dict[str, Model | list[Model]] | None,
+    roles: dict[str, Model | list[Model]] | None,
+) -> dict[str, Model | list[Model]]:
+    """The task's own roles to use for roles whose credentials are redacted.
+
+    A role model created from a log (for a retry) lacks its credentials. When
+    the reloaded task defines that role with the same model, as logs record
+    it, the task's model has them.
+    """
+
+    def models(role: Model | list[Model]) -> list[Model]:
+        return role if isinstance(role, list) else [role]
+
+    def as_logged(role: Model | list[Model]) -> list[dict[str, Any]]:
+        return [model_to_model_config(model).model_dump() for model in models(role)]
+
+    roles = roles or {}
+    return {
+        name: task_role
+        for name, task_role in (task_roles or {}).items()
+        if name in roles
+        and any(
+            model._redacted or redacted_names(model.config.extra_headers)
+            for model in models(roles[name])
+        )
+        and as_logged(task_role) == as_logged(roles[name])
+    }
 
 
 def _retain_untrusted_content(task: Task, previous_log: EvalLog) -> None:

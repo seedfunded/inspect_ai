@@ -191,7 +191,26 @@ Logs are often shared, so Inspect does not record credentials in them. The `api_
 
 Redaction is by name only: a credential under another name, or in a URL query string, is recorded as given. Logs written by earlier versions keep what they recorded.
 
-A model created from a log (by `inspect eval-retry` or `inspect score`) does not have the redacted values, and refuses to send requests rather than send `<redacted>`. Any model argument, header or base URL `user:password@` that is exactly `<redacted>` is refused, whatever its name; text that only contains it is not. When scoring, pass the model again with `--model` or `--model-role` (`model` or `model_roles` from Python).
+A model created from a log (by `eval_retry()` or `score()`) does not have the redacted values, and refuses to send requests rather than send `<redacted>`. Any model argument, header or base URL `user:password@` that is exactly `<redacted>` is refused, whatever its name; text that only contains it is not. When scoring, pass the model again with `model` or `model_roles` (`--model` or `--model-role`).
+
+When retrying, pass the credentials again: `extra_headers` and `model_args` for the evaluated model, and `model_roles` for a role's model.
+
+``` python
+eval_retry(
+    "logs/<log-file-name>.eval",
+    extra_headers={"Authorization": "Bearer ..."},
+    model_args={"auth_token": "..."},
+    model_roles={
+        "grader": get_model("openai/gpt-6-luna", default_headers={"X-Api-Key": "..."})
+    },
+)
+```
+
+`inspect eval-retry` takes the same as `--extra-headers`, `-M` and `--model-role`. A retry sends a credential only when you pass it: unlike on `inspect eval`, these options are not read from environment variables. Pass them each time, for example `--extra-headers "$INSPECT_EVAL_EXTRA_HEADERS"` (a value kept only in a `.env` file is not in the shell, so export it first). A credential that was first given another way (for example in a generate config file or a model spec) is passed again through these.
+
+-   Only what the log has redacted is taken, by name. Other headers and arguments are not added, and what the log recorded is not changed. For a role, only the headers and model arguments of the model you pass are used.
+-   A header or role model that the task's own code sets is taken from the task when it is loaded again, so it need not be passed. If the eval replaced such a header with another value, or gave the same role model another credential, the task's value is sent unless you pass all of that header's or role's credentials.
+-   Not supported: a redacted base URL, a role with more than one model, a credential inside a list, and a model passed as a task or solver argument.
 
 Within an [eval set](eval-sets.qmd), two tasks that differ only in a redacted value are treated as the same task.
 
